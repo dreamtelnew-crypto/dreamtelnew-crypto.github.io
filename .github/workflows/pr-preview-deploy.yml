@@ -20,6 +20,7 @@ jobs:
   deploy:
     name: Deploy preview artifact
     if: >-
+      github.repository == 'fmhy/edit' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest

@@ -21,7 +21,7 @@ import type { DefaultTheme } from 'vitepress'
 export const meta = {
   name: 'freemediaheckyeah',
   description: 'The largest collection of free stuff on the internet!',
-  hostname: 'https://fmhy.net',
+  hostname: process.env.SITE_HOST || 'https://dreamtelnew-crypto.github.io',
   keywords: ['stream', 'movies', 'gaming', 'reading', 'anime'],
   build: {
     api: true,
@@ -138,7 +138,10 @@ const isFalsy = (val?: string) =>
 if (isFalsy(safeEnv('FMHY_BUILD_NSFW'))) {
   meta.build.nsfw = false
 }
-if (isFalsy(safeEnv('FMHY_BUILD_API'))) {
+if (
+  isFalsy(safeEnv('FMHY_BUILD_API')) ||
+  (safeEnv('GITHUB_ACTIONS') && safeEnv('FMHY_BUILD_API') !== 'true')
+) {
   meta.build.api = false
 }
 
@@ -155,7 +158,9 @@ export const commitRef =
       ? formatCommitRef(commitStart)
       : 'dev'
 
-export const feedback = `<a href="/feedback" class="feedback-footer">Made with ❤</a>`
+export const feedback = meta.build.api
+  ? `<a href="/feedback" class="feedback-footer">Made with ❤</a>`
+  : `Mirror synced from <a href="https://github.com/fmhy/edit">fmhy/edit</a>`
 
 export const socialLinks: DefaultTheme.SocialLink[] = [
   { icon: 'github', link: 'https://github.com/fmhy/edit' },

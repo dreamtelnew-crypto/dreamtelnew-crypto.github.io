@@ -30,7 +30,12 @@ import { replaceNoteLink } from './utils/markdown'
 
 // @unocss-include
 
-const baseUrl = process.env.GITHUB_ACTIONS ? '/edit' : '/'
+const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1]
+const baseUrl =
+  process.env.VITEPRESS_BASE ??
+  (process.env.GITHUB_ACTIONS && repoName && !repoName.endsWith('.github.io')
+    ? `/${repoName}`
+    : '/')
 
 // Sitemap host. Returns a bare origin from a bare host or http(s) URL, or
 // undefined when the value is unusable, so a bad value can never reach the

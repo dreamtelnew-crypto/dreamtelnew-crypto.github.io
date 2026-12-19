@@ -1,0 +1,309 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
+function updateFile(relPath, transform) {
+  const fullPath = path.resolve(relPath)
+  const raw = fs.readFileSync(fullPath, 'utf8')
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+  const normalized = raw.replace(/\r\n/g, '\n')
+  const updated = transform(normalized)
+  if (updated !== normalized) {
+    const out = eol === '\r\n' ? updated.replace(/\n/g, '\r\n') : updated
+    fs.writeFileSync(fullPath, out, 'utf8')
+    console.log(`Updated ${relPath}`)
+  }
+}
+
+function replaceOnce(text, target, replacement, label) {
+  if (text.includes(replacement)) return text
+  if (!text.includes(target)) {
+    throw new Error(
+      `Expected snippet not found in ${label}: ${target.slice(0, 80)}`
+    )
+  }
+  return text.replace(target, replacement)
+}
+
+// 1. Dynamic baseUrl (root '/' for *.github.io repos)
+updateFile('docs/.vitepress/config.mts', (text) => {
+  return replaceOnce(
+    text,
+    `const baseUrl = process.env.GITHUB_ACTIONS ? '/edit' : '/'`,
+    `const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1]
+const baseUrl =
+  process.env.VITEPRESS_BASE ??
+  (process.env.GITHUB_ACTIONS && repoName && !repoName.endsWith('.github.io')
+    ? \`/\${repoName}\`
+    : '/')`,
+    'docs/.vitepress/config.mts (baseUrl)'
+  )
+})
+
+// 2. Hostname + disable Cloudflare Worker API routes on static GitHub Pages
+updateFile('docs/.vitepress/shared.ts', (text) => {
+  let out = replaceOnce(
+    text,
+    `  hostname: 'https://fmhy.net',`,
+    `  hostname: process.env.SITE_HOST || 'https://dreamtelnew-crypto.github.io',`,
+    'docs/.vitepress/shared.ts (hostname)'
+  )
+
+  out = replaceOnce(
+    out,
+    `if (isFalsy(safeEnv('FMHY_BUILD_API'))) {
+  meta.build.api = false
+}`,
+    `if (
+  isFalsy(safeEnv('FMHY_BUILD_API')) ||
+  (safeEnv('GITHUB_ACTIONS') && safeEnv('FMHY_BUILD_API') !== 'true')
+) {
+  meta.build.api = false
+}`,
+    'docs/.vitepress/shared.ts (api default)'
+  )
+
+  out = replaceOnce(
+    out,
+    `export const feedback = \`<a href="/feedback" class="feedback-footer">Made with ❤</a>\``,
+    `export const feedback = meta.build.api
+  ? \`<a href="/feedback" class="feedback-footer">Made with ❤</a>\`
+  : \`Mirror synced from <a href="https://github.com/fmhy/edit">fmhy/edit</a>\``,
+    'docs/.vitepress/shared.ts (feedback)'
+  )
+
+  return out
+})
+
+// 3. Single-core inline fallback for semantic indexing on low-core CI containers
+updateFile('docs/.vitepress/hooks/semantic.ts', (text) => {
+  if (text.includes('Semantic worker exited unexpectedly')) return text
+  return replaceOnce(
+    text,
+    `async function embedAll(texts: string[]): Promise<Float32Array> {
+  const out = new Float32Array(texts.length * SEMANTIC_DIMS)
+  const batches: number[] = []
+  for (let i = 0; i < texts.length; i += BATCH_SIZE) batches.push(i)
+  const threads = Math.max(
+    1,
+    Math.min(os.availableParallelism() - 1, batches.length)
+  )
+  const workers = Array.from(
+    { length: threads },
+    () => new Worker(new URL('./semantic-worker.mjs', import.meta.url))
+  )
+  try {
+    await Promise.all(
+      workers.map(async (worker) => {
+        for (let start = batches.shift(); start !== undefined;) {
+          const texts_ = texts.slice(start, start + BATCH_SIZE)
+          const vectors = await new Promise<Float32Array>((resolve, reject) => {
+            worker.once('message', ({ out }) => resolve(out))
+            worker.once('error', reject)
+            worker.postMessage({ id: start, texts: texts_ })
+          })
+          worker.removeAllListeners('error')
+          out.set(vectors, start * SEMANTIC_DIMS)
+          start = batches.shift()
+        }
+      })
+    )
+  } finally {
+    await Promise.all(workers.map((w) => w.terminate()))
+  }
+  return out
+}`,
+    `async function embedAll(texts: string[]): Promise<Float32Array> {
+  const out = new Float32Array(texts.length * SEMANTIC_DIMS)
+  const batches: number[] = []
+  for (let i = 0; i < texts.length; i += BATCH_SIZE) batches.push(i)
+  const threads = Math.max(
+    1,
+    Math.min(os.availableParallelism() - 1, batches.length)
+  )
+  if (threads === 1) {
+    const { embed } = await import('@ternlight/base')
+    let done = 0
+    for (const start of batches) {
+      const slice = texts.slice(start, start + BATCH_SIZE)
+      slice.forEach((text, i) => out.set(embed(text), (start + i) * SEMANTIC_DIMS))
+      done++
+      if (done % 15 === 0 || done === batches.length) {
+        consola.info(\`Semantic index progress: \${done}/\${batches.length} batches\`)
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+    return out
+  }
+  const workers = Array.from(
+    { length: threads },
+    () => new Worker(new URL('./semantic-worker.mjs', import.meta.url))
+  )
+  try {
+    await Promise.all(
+      workers.map(async (worker) => {
+        for (let start = batches.shift(); start !== undefined;) {
+          const texts_ = texts.slice(start, start + BATCH_SIZE)
+          const vectors = await new Promise<Float32Array>((resolve, reject) => {
+            const onMessage = ({ out }: { out: Float32Array }) => {
+              cleanup()
+              resolve(out)
+            }
+            const onError = (err: Error) => {
+              cleanup()
+              reject(err)
+            }
+            const onExit = (code: number) => {
+              cleanup()
+              reject(new Error(\`Semantic worker exited unexpectedly (\${code})\`))
+            }
+            const cleanup = () => {
+              worker.off('message', onMessage)
+              worker.off('error', onError)
+              worker.off('exit', onExit)
+            }
+            worker.once('message', onMessage)
+            worker.once('error', onError)
+            worker.once('exit', onExit)
+            worker.postMessage({ id: start, texts: texts_ })
+          })
+          out.set(vectors, start * SEMANTIC_DIMS)
+          start = batches.shift()
+        }
+      })
+    )
+  } finally {
+    await Promise.all(workers.map((w) => w.terminate()))
+  }
+  return out
+}`,
+    'docs/.vitepress/hooks/semantic.ts (embedAll)'
+  )
+})
+
+// 4. Auto-deploy GitHub Pages on push to main + workflow_call
+updateFile(
+  '.github/workflows/deploy-gh-pages.yml',
+  () => `name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # Full history so generate-removed.js can read git log for the
+          # "recently removed" page.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+      - name: Cache semantic search embeddings
+        uses: actions/cache@v4
+        with:
+          path: docs/.vitepress/cache
+          key: semantic-cache-\${{ hashFiles('docs/**/*.md', '!docs/public/single-page.md', '!docs/recently-removed.md') }}
+          restore-keys: |
+            semantic-cache-
+      - name: Install dependencies
+        run: pnpm install
+      - name: Build with VitePress
+        env:
+          FMHY_BUILD_API: 'false'
+          SITE_HOST: https://\${{ github.repository_owner }}.github.io
+          VITEPRESS_BASE: '/'
+        run: |
+          pnpm docs:build
+          touch docs/.vitepress/dist/.nojekyll
+      - name: Upload artifact
+        id: deployment
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: \${{ steps.deployment.outputs.page_url }}
+    needs: build
+    runs-on: ubuntu-latest
+    name: Deploy
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+`
+)
+
+// 5. Gate upstream-only workflows to fmhy/edit
+updateFile('.github/workflows/deploy-api.yml', (text) => {
+  return replaceOnce(
+    text,
+    `  ci:
+    name: Build and Deploy`,
+    `  ci:
+    if: github.repository == 'fmhy/edit'
+    name: Build and Deploy`,
+    '.github/workflows/deploy-api.yml'
+  )
+})
+
+updateFile('.github/workflows/pr-preview-build.yml', (text) => {
+  if (text.includes(`github.repository == 'fmhy/edit'`)) return text
+  return replaceOnce(
+    text,
+    `  decide:
+    name: Check preview eligibility
+    runs-on: ubuntu-latest
+    if: >-`,
+    `  decide:
+    name: Check preview eligibility
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'fmhy/edit' && (`,
+    '.github/workflows/pr-preview-build.yml (if open)'
+  ).replace(
+    `      || github.event.label.name == 'preview' || github.event.label.name ==
+      'skip-preview'`,
+    `      || github.event.label.name == 'preview' || github.event.label.name ==
+      'skip-preview')`
+  )
+})
+
+updateFile('.github/workflows/pr-preview-deploy.yml', (text) => {
+  if (text.includes(`github.repository == 'fmhy/edit'`)) return text
+  return replaceOnce(
+    text,
+    `  deploy:
+    name: Deploy preview artifact
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&`,
+    `  deploy:
+    name: Deploy preview artifact
+    if: >-
+      github.repository == 'fmhy/edit' &&
+      github.event.workflow_run.conclusion == 'success' &&`,
+    '.github/workflows/pr-preview-deploy.yml'
+  )
+})

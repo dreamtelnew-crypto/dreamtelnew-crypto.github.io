@@ -13,9 +13,10 @@ jobs:
     name: Check preview eligibility
     runs-on: ubuntu-latest
     if: >-
+      github.repository == 'fmhy/edit' && (
       (github.event.action != 'labeled' && github.event.action != 'unlabeled')
       || github.event.label.name == 'preview' || github.event.label.name ==
-      'skip-preview'
+      'skip-preview')
     outputs:
       build: ${{ steps.check.outputs.build }}
       head_sha: ${{ steps.check.outputs.head_sha }}
